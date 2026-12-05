@@ -1,5 +1,6 @@
 """Triton Batched Ultra-Sparse Weight-Overlay Engine."""
 
+from sparse_overlay.kernels import apply_overlay_triton, is_triton_available
 from sparse_overlay.linear import (
     OverlayBackend,
     OverlayContext,
@@ -42,9 +43,11 @@ __all__ = [
     "RowPatch",
     "SparseOverlayLinear",
     "apply_overlay_reference",
+    "apply_overlay_triton",
     "compute_overlay_delta_reference",
     "diff_state_dicts",
     "get_active_patch_ids",
+    "is_triton_available",
     "load_spatch",
     "pack_patches",
     "save_spatch",

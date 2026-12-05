@@ -10,6 +10,7 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
+from sparse_overlay.kernels import apply_overlay_triton, is_triton_available
 from sparse_overlay.packing import (
     PackedCSRBatch,
     PackedLowRankBatch,
@@ -78,6 +79,8 @@ class SparseOverlayLinear(nn.Module):
         base_linear: nn.Linear,
         packed_batch: PackedPatchBatch,
         backend: OverlayBackend = "auto",
+        *,
+        use_autotune: bool = False,
     ) -> None:
         super().__init__()
         if not isinstance(base_linear, nn.Linear):
@@ -100,6 +103,7 @@ class SparseOverlayLinear(nn.Module):
         self.base_linear: nn.Linear = base_linear
         self.packed_batch: PackedPatchBatch = packed_batch
         self.backend: OverlayBackend = backend
+        self.use_autotune: bool = use_autotune
 
     @property
     def in_features(self) -> int:
@@ -155,10 +159,31 @@ class SparseOverlayLinear(nn.Module):
             )
 
         if self.backend == "triton":
-            raise RuntimeError(
-                "Triton backend requested, but Triton overlay kernels are not yet registered."
+            if not x.is_cuda:
+                raise RuntimeError(
+                    f"Triton backend requested, but input tensor is on device {x.device} "
+                    "(CUDA is required)."
+                )
+            if not is_triton_available():
+                raise RuntimeError(
+                    "Triton backend requested, but Triton is not available in this environment."
+                )
+            return apply_overlay_triton(
+                x,
+                base_out,
+                self.packed_batch,
+                patch_ids,
+                use_autotune=self.use_autotune,
             )
 
-        # In this phase (before Triton kernels exist), backend="auto" routes to "reference".
+        if self.backend == "auto" and x.is_cuda and is_triton_available():
+            return apply_overlay_triton(
+                x,
+                base_out,
+                self.packed_batch,
+                patch_ids,
+                use_autotune=self.use_autotune,
+            )
+
         delta = compute_overlay_delta_reference(x, patch_ids, self.packed_batch, fp64=False)
         return base_out + delta
