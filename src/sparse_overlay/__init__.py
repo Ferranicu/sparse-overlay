@@ -1,5 +1,11 @@
 """Triton Batched Ultra-Sparse Weight-Overlay Engine."""
 
+from sparse_overlay.linear import (
+    OverlayBackend,
+    OverlayContext,
+    SparseOverlayLinear,
+    get_active_patch_ids,
+)
 from sparse_overlay.packing import (
     PackedCSRBatch,
     PackedLowRankBatch,
@@ -17,18 +23,28 @@ from sparse_overlay.patch import (
     load_spatch,
     save_spatch,
 )
+from sparse_overlay.reference import (
+    apply_overlay_reference,
+    compute_overlay_delta_reference,
+)
 
 __all__ = [
     "CSRPatch",
     "LowRankPatch",
     "ModelPatch",
+    "OverlayBackend",
+    "OverlayContext",
     "PackedCSRBatch",
     "PackedLowRankBatch",
     "PackedPatchBatch",
     "PackedRowBatch",
     "Patch",
     "RowPatch",
+    "SparseOverlayLinear",
+    "apply_overlay_reference",
+    "compute_overlay_delta_reference",
     "diff_state_dicts",
+    "get_active_patch_ids",
     "load_spatch",
     "pack_patches",
     "save_spatch",
