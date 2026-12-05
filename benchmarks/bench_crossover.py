@@ -74,6 +74,7 @@ class CrossoverPoint:
     row_num_rows: int
     csr_nnz: int
     lowrank_rank: int
+    base_only_ms: float
     methods: dict[str, MethodTiming]
 
 
@@ -280,6 +281,16 @@ def _run_point(
     )
 
     methods: dict[str, MethodTiming] = {}
+    bias: torch.Tensor | None = None
+
+    # 0. Base-only projection F.linear(x, W, bias)
+    def _base_only() -> torch.Tensor:
+        return F.linear(x, weight, bias)
+
+    with torch.no_grad():
+        base_only_ms, base_peak_mb = _cuda_time_ms(_base_only, warmup=warmup, iters=iters)
+    base_bw, base_pct = _calc_bw(base_bytes, base_only_ms, peak_bw)
+    methods["base_only"] = MethodTiming("OK", base_only_ms, base_peak_mb, base_bw, base_pct)
 
     # 1. Sequential PyTorch weight mutate/revert
     def _run_seq_mutate_bench() -> tuple[float, float]:
@@ -405,6 +416,7 @@ def _run_point(
         row_num_rows=num_rows,
         csr_nnz=nnz,
         lowrank_rank=rank,
+        base_only_ms=base_only_ms,
         methods=methods,
     )
 
@@ -413,6 +425,12 @@ def _fmt_ms(m: MethodTiming) -> str:
     if m.status != "OK" or m.latency_ms is None:
         return m.status
     return f"{m.latency_ms:.3f}"
+
+
+def _fmt_ov_ms(m: MethodTiming) -> str:
+    if m.status != "OK" or m.overlay_only_ms is None:
+        return "-"
+    return f"{m.overlay_only_ms:.3f}"
 
 
 def _fmt_bw(m: MethodTiming) -> str:
@@ -443,23 +461,28 @@ def format_crossover_markdown(
         lines.append(f"## {mode} (`S={seq_len}`)")
         lines.append("")
         lines.append(
-            "| K | Density (%) | Seq Mutate (ms) | Dense BMM (ms) | PyTorch LR BMM (ms) "
-            "| Triton Row (ms) | Triton CSR (ms) | Triton LR (ms) "
+            "| K | Density (%) | Base (ms) | Seq Mutate (ms) | Dense BMM (ms) "
+            "| PyTorch LR BMM (ms) | Triton Row (ms) | Row Ov (ms) "
+            "| Triton CSR (ms) | CSR Ov (ms) | Triton LR (ms) | LR Ov (ms) "
             "| Row Ov BW (GB/s) | CSR Ov BW (GB/s) | LR Ov BW (GB/s) |"
         )
         lines.append(
-            "|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|"
+            "|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|"
         )
         for p in [pt for pt in points if pt.seq_len == seq_len]:
             m = p.methods
             lines.append(
                 f"| {p.k} | {p.density_pct:g} "
+                f"| {p.base_only_ms:.3f} "
                 f"| {_fmt_ms(m['seq_mutate'])} "
                 f"| {_fmt_ms(m['batched_dense_bmm'])} "
                 f"| {_fmt_ms(m['pytorch_lowrank_bmm'])} "
                 f"| {_fmt_ms(m['triton_row'])} "
+                f"| {_fmt_ov_ms(m['triton_row'])} "
                 f"| {_fmt_ms(m['triton_csr'])} "
+                f"| {_fmt_ov_ms(m['triton_csr'])} "
                 f"| {_fmt_ms(m['triton_lowrank'])} "
+                f"| {_fmt_ov_ms(m['triton_lowrank'])} "
                 f"| {_fmt_bw(m['triton_row'])} "
                 f"| {_fmt_bw(m['triton_csr'])} "
                 f"| {_fmt_bw(m['triton_lowrank'])} |"
@@ -522,12 +545,16 @@ def run_benchmark(
                 points.append(pt)
                 print(
                     f"[S={seq_len:3d} K={k:3d} d={density_pct:6g}%] "
+                    f"base={pt.base_only_ms:.3f}ms "
                     f"seq={_fmt_ms(pt.methods['seq_mutate'])}ms "
                     f"dense={_fmt_ms(pt.methods['batched_dense_bmm'])}ms "
                     f"pt_lr={_fmt_ms(pt.methods['pytorch_lowrank_bmm'])}ms "
-                    f"row={_fmt_ms(pt.methods['triton_row'])}ms "
-                    f"csr={_fmt_ms(pt.methods['triton_csr'])}ms "
-                    f"lr={_fmt_ms(pt.methods['triton_lowrank'])}ms",
+                    f"row={_fmt_ms(pt.methods['triton_row'])}"
+                    f"(ov={_fmt_ov_ms(pt.methods['triton_row'])})ms "
+                    f"csr={_fmt_ms(pt.methods['triton_csr'])}"
+                    f"(ov={_fmt_ov_ms(pt.methods['triton_csr'])})ms "
+                    f"lr={_fmt_ms(pt.methods['triton_lowrank'])}"
+                    f"(ov={_fmt_ov_ms(pt.methods['triton_lowrank'])})ms",
                     flush=True,
                 )
 

@@ -21,6 +21,7 @@ from pathlib import Path
 from typing import Any
 
 import torch
+import torch.nn.functional as F
 from torch import nn
 
 from sparse_overlay.engine import MultiPatchEngine, resolve_decoder_layers
@@ -51,6 +52,43 @@ class QwenBenchEntry:
     total_layers: int
     first_edited_layer: int | None
     max_abs_diff_vs_seq: float | None = None
+    argmax_match_pct: float | None = None
+    mean_kl_div: float | None = None
+
+
+def compute_logit_parity_metrics(
+    overlay_logits: torch.Tensor,
+    seq_logits: torch.Tensor,
+) -> tuple[float, float, float]:
+    """Compute (max_abs_diff, argmax_match_pct, mean_kl_div) in FP32.
+
+    ``mean_kl_div`` computes ``KL(P_seq || P_overlay)`` in nats using FP32
+    log-softmax probabilities via ``F.kl_div(..., log_target=True)``, summed
+    over the vocabulary dimension and averaged across ``(M, K, T)``.
+    """
+    ov_f32 = overlay_logits.detach().to(torch.float32)
+    seq_f32 = seq_logits.detach().to(torch.float32)
+
+    max_abs_diff = float((ov_f32 - seq_f32).abs().max().item())
+
+    ov_top1 = ov_f32.argmax(dim=-1)
+    seq_top1 = seq_f32.argmax(dim=-1)
+    argmax_match_pct = float((ov_top1 == seq_top1).to(torch.float32).mean().item() * 100.0)
+
+    ov_log_probs = F.log_softmax(ov_f32, dim=-1)
+    seq_log_probs = F.log_softmax(seq_f32, dim=-1)
+    kl_per_pos = (
+        F.kl_div(
+            ov_log_probs,
+            seq_log_probs,
+            log_target=True,
+            reduction="none",
+        )
+        .sum(dim=-1)
+        .clamp_min(0.0)
+    )
+    mean_kl_div = float(kl_per_pos.mean().item())
+    return max_abs_diff, argmax_match_pct, mean_kl_div
 
 
 def _is_oom_error(exc: BaseException) -> bool:
@@ -62,7 +100,7 @@ def _is_oom_error(exc: BaseException) -> bool:
 def _load_qwen_model(model_id: str, device: torch.device) -> nn.Module:
     from transformers import AutoModelForCausalLM, AutoModelForImageTextToText
 
-    load_kwargs: dict[str, Any] = {"torch_dtype": torch.bfloat16}
+    load_kwargs: dict[str, Any] = {"dtype": torch.bfloat16}
     try:
         model: nn.Module = AutoModelForCausalLM.from_pretrained(model_id, **load_kwargs)
     except (ValueError, KeyError, OSError, TypeError, RuntimeError) as causal_exc:
@@ -236,9 +274,10 @@ def format_qwen_markdown(
         "",
         (
             "| Kind | K | Seq (ms) | Overlay No-Fork (ms) | No-Fork Speedup "
-            "| Overlay Fork (ms) | Fork Speedup | Peak VRAM Fork (MB) | Max Logit Diff |"
+            "| Overlay Fork (ms) | Fork Speedup | Peak VRAM Fork (MB) "
+            "| Max Logit Diff | Argmax Match (%) | Mean KL Div |"
         ),
-        "|---|---:|---:|---:|---:|---:|---:|---:|---:|",
+        "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
     ]
     for e in entries:
         seq_s = f"{e.seq_ms:.2f}" if e.seq_ms is not None else "OOM"
@@ -248,9 +287,11 @@ def format_qwen_markdown(
         fk_sp = f"{e.fork_speedup:.2f}x" if e.fork_speedup is not None else "-"
         fk_mb = f"{e.fork_peak_mb:.1f}" if e.fork_peak_mb is not None else "OOM"
         diff_s = f"{e.max_abs_diff_vs_seq:.4e}" if e.max_abs_diff_vs_seq is not None else "-"
+        argmax_s = f"{e.argmax_match_pct:.1f}%" if e.argmax_match_pct is not None else "-"
+        kl_s = f"{e.mean_kl_div:.4e}" if e.mean_kl_div is not None else "-"
         lines.append(
             f"| {e.patch_kind} | {e.k} | {seq_s} | {nf_s} | {nf_sp} "
-            f"| {fk_s} | {fk_sp} | {fk_mb} | {diff_s} |"
+            f"| {fk_s} | {fk_sp} | {fk_mb} | {diff_s} | {argmax_s} | {kl_s} |"
         )
     lines.append("")
     return "\n".join(lines)
@@ -324,8 +365,7 @@ def run_benchmark(
                     orig_weights,
                     logits_to_keep=1,
                 )
-                if k == 8:
-                    seq_logits = seq_fn()
+                seq_logits = seq_fn().detach().cpu()
                 seq_ms, seq_peak_mb = _cuda_time_ms(seq_fn, warmup=warmup, iters=iters)
             except (torch.OutOfMemoryError, RuntimeError) as exc:
                 if not _is_oom_error(exc):
@@ -341,6 +381,8 @@ def run_benchmark(
             skipped_evals = 0
             first_edited: int | None = None
             max_abs_diff: float | None = None
+            argmax_match_pct: float | None = None
+            mean_kl_div: float | None = None
 
             with MultiPatchEngine().attach(
                 model, patches, backend="triton", use_autotune=True
@@ -374,9 +416,11 @@ def run_benchmark(
                     fork_logits, stats = fork_fn()
                     skipped_evals = stats.skipped_layer_evals
                     if seq_logits is not None:
-                        max_abs_diff = float(
-                            (fork_logits.float() - seq_logits.float()).abs().max().item()
+                        max_abs_diff, argmax_match_pct, mean_kl_div = compute_logit_parity_metrics(
+                            fork_logits.detach().cpu(),
+                            seq_logits,
                         )
+                    del fork_logits
                     fork_ms, fork_peak_mb = _cuda_time_ms(fork_fn, warmup=warmup, iters=iters)
                 except (torch.OutOfMemoryError, RuntimeError) as exc:
                     if not _is_oom_error(exc):
@@ -411,11 +455,14 @@ def run_benchmark(
                 total_layers=total_layers,
                 first_edited_layer=first_edited,
                 max_abs_diff_vs_seq=max_abs_diff,
+                argmax_match_pct=argmax_match_pct,
+                mean_kl_div=mean_kl_div,
             )
             entries.append(entry)
             print(
                 f"[{kind:3s} K={k:2d}] seq={seq_ms}ms nofork={nofork_ms}ms "
-                f"fork={fork_ms}ms speedup={fk_speedup}",
+                f"fork={fork_ms}ms speedup={fk_speedup} "
+                f"argmax={argmax_match_pct}% kl={mean_kl_div}",
                 flush=True,
             )
 
