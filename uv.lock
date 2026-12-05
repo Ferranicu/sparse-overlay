@@ -1420,8 +1420,6 @@ version = "0.1.0"
 source = { editable = "." }
 dependencies = [
     { name = "numpy" },
-    { name = "pytest" },
-    { name = "ruff" },
     { name = "torch" },
 ]
 
@@ -1436,14 +1434,14 @@ gpu = [
 [package.dev-dependencies]
 dev = [
     { name = "mypy" },
+    { name = "pytest" },
+    { name = "ruff" },
 ]
 
 [package.metadata]
 requires-dist = [
     { name = "accelerate", marker = "extra == 'gpu'" },
     { name = "numpy" },
-    { name = "pytest" },
-    { name = "ruff" },
     { name = "safetensors", marker = "extra == 'gpu'" },
     { name = "torch" },
     { name = "transformers", marker = "extra == 'gpu'" },
@@ -1452,7 +1450,11 @@ requires-dist = [
 provides-extras = ["gpu"]
 
 [package.metadata.requires-dev]
-dev = [{ name = "mypy", specifier = ">=2.4.1" }]
+dev = [
+    { name = "mypy", specifier = ">=2.4.1" },
+    { name = "pytest" },
+    { name = "ruff" },
+]
 
 [[package]]
 name = "sympy"

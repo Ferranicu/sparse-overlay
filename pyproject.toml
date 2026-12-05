@@ -10,8 +10,6 @@ requires-python = ">=3.12"
 dependencies = [
     "numpy",
     "torch",
-    "pytest",
-    "ruff",
 ]
 
 [project.optional-dependencies]
@@ -57,4 +55,6 @@ ignore_errors = true
 [dependency-groups]
 dev = [
     "mypy>=2.4.1",
+    "pytest",
+    "ruff",
 ]
