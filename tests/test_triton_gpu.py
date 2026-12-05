@@ -377,3 +377,140 @@ def test_triton_cuda_graph_capture_and_replay(kind: str, use_autotune: bool) -> 
         rtol=rtol,
         atol=atol,
     )
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("seq_len", [128, 137])
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16])
+@pytest.mark.parametrize("use_autotune", [False, True])
+def test_csr_prefill_coalesced_parity(
+    seq_len: int,
+    dtype: torch.dtype,
+    use_autotune: bool,
+) -> None:
+    """Verify coalesced S-major CSR prefill path on power-of-two (128) and tail-masked (137) S."""
+    device = _require_cuda_triton()
+    torch.manual_seed(2026 + seq_len)
+    out_f, in_f = 384, 256
+    batch_size = 8
+
+    base_linear = nn.Linear(in_f, out_f, bias=True, device=device, dtype=dtype)
+    orig_ptr = base_linear.weight.data_ptr()
+    orig_weight = base_linear.weight.detach().clone()
+
+    # Include empty patch 0 and patches with multi-tile row nnz (> 32 nonzeros on active rows)
+    gen = torch.Generator(device="cpu").manual_seed(777 + seq_len)
+    scale = (in_f**-0.5) * 0.5
+    patches: list[CSRPatch] = [CSRPatch.empty(out_f, in_f, dtype=dtype, device=device)]
+    for k in range(1, batch_size):
+        # Concentrate entries on a subset of rows so some rows exceed BLOCK_NNZ
+        num_hot_rows = 4 + (k % 5)
+        hot_rows = torch.randperm(out_f, generator=gen)[:num_hot_rows]
+        nnz_raw = 48 * num_hot_rows
+        rows = hot_rows[torch.randint(0, num_hot_rows, (nnz_raw,), generator=gen)].to(
+            device=device, dtype=torch.int32
+        )
+        cols = torch.randint(0, in_f, (nnz_raw,), generator=gen, dtype=torch.int32).to(device)
+        vals = (torch.randn((nnz_raw,), generator=gen) * scale).to(device=device, dtype=dtype)
+        vals[vals == 0] = 0.25
+        patches.append(CSRPatch.from_coo(rows, cols, vals, (out_f, in_f)))
+
+    packed = PackedCSRBatch(patches)
+    assert packed.max_row_nnz > 32
+    layer = SparseOverlayLinear(base_linear, packed, backend="triton", use_autotune=use_autotune)
+
+    x = (torch.randn((batch_size, seq_len, in_f), device=device, dtype=torch.float32) * 0.4).to(
+        dtype
+    )
+    patch_ids = torch.tensor([0, 3, 1, 7, 2, 5, 4, 6], device=device, dtype=torch.int32)
+
+    with torch.no_grad(), OverlayContext(patch_ids):
+        out = layer(x)
+
+    ref_fp64 = apply_overlay_reference(
+        x,
+        base_linear.weight,
+        packed,
+        patch_ids,
+        bias=base_linear.bias,
+        fp64=True,
+    )
+    rtol, atol = _tolerances_for_dtype(dtype)
+    assert out.dtype == dtype
+    assert out.shape == (batch_size, seq_len, out_f)
+    torch.testing.assert_close(
+        out.to(torch.float32),
+        ref_fp64.to(torch.float32),
+        rtol=rtol,
+        atol=atol,
+    )
+    assert base_linear.weight.data_ptr() == orig_ptr
+    assert torch.equal(base_linear.weight.detach(), orig_weight)
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("use_autotune", [False, True])
+def test_csr_prefill_cuda_graph_capture_and_replay_s128(use_autotune: bool) -> None:
+    """Verify CUDA Graph capture and replay specifically exercises the S=128 CSR x_t path."""
+    device = _require_cuda_triton()
+    torch.manual_seed(1280)
+    dtype = torch.bfloat16
+    out_f, in_f = 512, 256
+    batch_size = 8
+    seq_len = 128
+
+    base_linear = nn.Linear(in_f, out_f, bias=False, device=device, dtype=dtype)
+    patches = _make_cuda_patches(
+        "csr",
+        batch_size,
+        out_f,
+        in_f,
+        dtype=dtype,
+        device=device,
+        seed=1280,
+        include_empty=True,
+    )
+    packed = pack_patches(patches)
+    layer = SparseOverlayLinear(base_linear, packed, backend="triton", use_autotune=use_autotune)
+
+    static_x = (torch.randn((batch_size, seq_len, in_f), device=device) * 0.5).to(dtype)
+    static_patch_ids = torch.arange(batch_size, device=device, dtype=torch.int32)
+    static_out = torch.empty((batch_size, seq_len, out_f), device=device, dtype=dtype)
+
+    # Warmup outside capture so Triton compilation/autotuning completes before graph capture
+    s = torch.cuda.Stream()
+    s.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(s), torch.no_grad(), OverlayContext(static_patch_ids):
+        for _ in range(3):
+            static_out.copy_(layer(static_x))
+    torch.cuda.current_stream().wait_stream(s)
+    torch.cuda.synchronize()
+
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph), torch.no_grad(), OverlayContext(static_patch_ids):
+        static_out.copy_(layer(static_x))
+    torch.cuda.synchronize()
+
+    new_x = (torch.randn((batch_size, seq_len, in_f), device=device) * 0.5).to(dtype)
+    new_patch_ids = torch.tensor([6, 0, 4, 2, 7, 1, 5, 3], device=device, dtype=torch.int32)
+    static_x.copy_(new_x)
+    static_patch_ids.copy_(new_patch_ids)
+
+    graph.replay()
+    torch.cuda.synchronize()
+
+    expected = apply_overlay_reference(
+        new_x,
+        base_linear.weight,
+        packed,
+        new_patch_ids,
+        bias=None,
+        fp64=True,
+    )
+    rtol, atol = _tolerances_for_dtype(dtype)
+    torch.testing.assert_close(
+        static_out.to(torch.float32),
+        expected.to(torch.float32),
+        rtol=rtol,
+        atol=atol,
+    )
