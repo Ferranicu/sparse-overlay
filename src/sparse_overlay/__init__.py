@@ -1,5 +1,6 @@
 """Triton Batched Ultra-Sparse Weight-Overlay Engine."""
 
+from sparse_overlay.engine import MultiPatchEngine, ScoreStats, resolve_decoder_layers
 from sparse_overlay.kernels import apply_overlay_triton, is_triton_available
 from sparse_overlay.linear import (
     OverlayBackend,
@@ -33,6 +34,7 @@ __all__ = [
     "CSRPatch",
     "LowRankPatch",
     "ModelPatch",
+    "MultiPatchEngine",
     "OverlayBackend",
     "OverlayContext",
     "PackedCSRBatch",
@@ -41,6 +43,7 @@ __all__ = [
     "PackedRowBatch",
     "Patch",
     "RowPatch",
+    "ScoreStats",
     "SparseOverlayLinear",
     "apply_overlay_reference",
     "apply_overlay_triton",
@@ -50,5 +53,6 @@ __all__ = [
     "is_triton_available",
     "load_spatch",
     "pack_patches",
+    "resolve_decoder_layers",
     "save_spatch",
 ]
