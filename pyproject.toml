@@ -1,0 +1,38 @@
+[project]
+name = "sparse-overlay"
+version = "0.1.0"
+description = "Triton Batched Ultra-Sparse Weight-Overlay Engine for concurrently evaluating K heterogeneous sparse weight patches over a single frozen LLM checkpoint."
+readme = "README.md"
+authors = [
+    { name = "Ferranicu", email = "byfesis@gmail.com" }
+]
+requires-python = ">=3.12"
+dependencies = [
+    "numpy",
+    "torch",
+    "pytest",
+    "ruff",
+]
+
+[project.optional-dependencies]
+gpu = [
+    "triton; sys_platform == 'linux'",
+    "transformers",
+    "safetensors",
+    "accelerate",
+]
+
+[build-system]
+requires = ["uv_build>=0.13.13,<0.14.0"]
+build-backend = "uv_build"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+markers = [
+    "gpu: tests requiring CUDA and Triton (run on NVIDIA L4; skip locally with '-m \"not gpu\"')",
+]
+
+[tool.ruff]
+target-version = "py312"
+line-length = 100
+src = ["src", "tests"]
